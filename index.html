@@ -194,6 +194,9 @@
     font-size: 12px;
   }
   .diff-head .notice.show { display: inline-flex; }
+  .diff-head .icon-btn { width: 28px; height: 28px; border: none; background: transparent; }
+  main.maximized { padding: 12px 16px 16px; }
+  main.maximized .input-panel { display: none; }
   .diff-body { flex: 1; overflow: auto; }
 
   /* ---------- 并排视图 ---------- */
@@ -201,7 +204,6 @@
   .diff-row {
     display: grid;
     grid-template-columns: 44px 1fr 44px 1fr;
-    border-bottom: 1px solid var(--border);
     font-family: "SF Mono", "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace;
     font-size: 13px; line-height: 1.7;
   }
@@ -240,6 +242,13 @@
   .u-del .u-sign { color: var(--c-del); }
   .u-add .u-sign { color: var(--c-add); }
 
+  /* 「只显示差异」折叠未更改行时的占位行 */
+  .diff-skip, .u-skip {
+    padding: 3px 8px; text-align: center;
+    color: var(--text-faint); font-size: 12px;
+    background: var(--bg); user-select: none;
+  }
+
   /* ---------- Toast ---------- */
   #toast {
     position: fixed; bottom: 28px; left: 50%; transform: translateX(-50%) translateY(20px);
@@ -251,6 +260,19 @@
   }
   #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
   #toast svg { width: 15px; height: 15px; }
+
+  /* ---------- 恢复上次会话提示条 ---------- */
+  #restoreBar {
+    position: fixed; bottom: 28px; left: 50%; transform: translateX(-50%) translateY(20px);
+    display: flex; align-items: center; gap: 10px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    box-shadow: 0 8px 24px rgba(0,0,0,.15);
+    padding: 10px 10px 10px 14px; font-size: 13px; color: var(--text);
+    opacity: 0; pointer-events: none; transition: all .22s; z-index: 150;
+  }
+  #restoreBar.show { opacity: 1; transform: translateX(-50%) translateY(0); pointer-events: auto; }
+  #restoreBar svg { width: 15px; height: 15px; color: var(--text-muted); flex-shrink: 0; }
+  #restoreBar .btn { height: 30px; padding: 0 14px; }
 
   .hidden { display: none !important; }
 
@@ -318,6 +340,10 @@
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 7 4 4 20 4 20 7"/><line x1="9" y1="20" x2="15" y2="20"/><line x1="12" y1="4" x2="12" y2="20"/></svg>
     忽略大小写
   </button>
+  <button class="btn toggle" id="onlyDiffBtn" title="隐藏未更改的行，只显示有差异的部分" aria-pressed="false">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
+    只显示差异
+  </button>
 
   <div class="divider"></div>
 
@@ -372,10 +398,19 @@
         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
         文本较长，已使用前缀/后缀裁剪 + 中段 LCS 进行快速对比，结果可能存在偏差。
       </span>
+      <div class="spacer"></div>
+      <button class="icon-btn" id="fullscreenBtn" title="全屏查看" aria-label="全屏查看"></button>
     </div>
     <div class="diff-body" id="diffBody"></div>
   </div>
 </main>
+
+<div id="restoreBar">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
+  <span>是否恢复上次会话？</span>
+  <button class="btn primary" id="restoreYes">恢复</button>
+  <button class="btn ghost" id="restoreNo">忽略</button>
+</div>
 
 <div id="toast"></div>
 
@@ -385,7 +420,7 @@
    - 双栏输入：支持粘贴与拖拽 .txt 文件
    - 行级 LCS diff，字符级高亮
    - 并排 / 统一视图切换
-   - 忽略空白 / 忽略大小写
+   - 忽略空白 / 忽略大小写 / 只显示差异
    - 复制 / 下载 unified diff
    ========================================================= */
 
@@ -398,6 +433,8 @@ const state = {
   view: 'side',
   ignoreWS: false,
   ignoreCase: false,
+  onlyDiff: false,
+  maximized: false,
   debounceTimer: null
 };
 
@@ -599,8 +636,24 @@ function renderCharDiff(segments, kind) {
 }
 
 /* ---------- 渲染 diff ---------- */
+// 「只显示差异」开启时，折叠连续的未更改行为一个占位标记；完全无差异则不折叠
+function filterOps(ops) {
+  if (!state.onlyDiff) return ops;
+  if (!ops.some(op => op.type !== 'equal')) return ops;
+  const out = [];
+  let skipped = 0;
+  for (const op of ops) {
+    if (op.type === 'equal') { skipped++; continue; }
+    if (skipped > 0) { out.push({ type: 'skip', count: skipped }); skipped = 0; }
+    out.push(op);
+  }
+  if (skipped > 0) out.push({ type: 'skip', count: skipped });
+  return out;
+}
+
 function renderSide(ops) {
   return ops.map(op => {
+    if (op.type === 'skip') return '<div class="diff-skip">⋯ ' + op.count + ' 行未更改 ⋯</div>';
     let leftNum = '', rightNum = '', leftClass = 'row-empty', rightClass = 'row-empty';
     let leftHtml = '<span class="empty-line"></span>', rightHtml = '<span class="empty-line"></span>';
     if (op.type === 'equal') {
@@ -634,6 +687,7 @@ function renderSide(ops) {
 
 function renderUnified(ops) {
   return ops.map(op => {
+    if (op.type === 'skip') return '<div class="u-skip">⋯ ' + op.count + ' 行未更改 ⋯</div>';
     if (op.type === 'equal') {
       const html = escapeHtml(op.oldLine || '');
       return '<div class="u-row u-eq"><span class="u-sign"> </span><span class="u-line">' + html + '</span></div>';
@@ -656,7 +710,9 @@ function renderUnified(ops) {
 }
 
 function renderDiff() {
+  saveSession();
   if (state.ops.length === 0) {
+    if (state.maximized) setMaximized(false);
     $('#main').classList.remove('has-diff');
     $('#main').classList.add('input-only');
     $('#statBar').classList.add('hidden');
@@ -672,9 +728,10 @@ function renderDiff() {
 
   $('#diffTitle').textContent = state.view === 'side' ? '并排对比' : '统一视图';
   $('#degradeNotice').classList.toggle('show', state.degraded);
+  const display = filterOps(state.ops);
   $('#diffBody').innerHTML = state.view === 'side'
-    ? '<div class="diff-side">' + renderSide(state.ops) + '</div>'
-    : '<div class="diff-unified">' + renderUnified(state.ops) + '</div>';
+    ? '<div class="diff-side">' + renderSide(display) + '</div>'
+    : '<div class="diff-unified">' + renderUnified(display) + '</div>';
 }
 
 /* ---------- 统计 ---------- */
@@ -853,17 +910,19 @@ document.querySelectorAll('#viewSeg button').forEach(b => {
   b.addEventListener('click', () => setView(b.dataset.view));
 });
 
-function toggleBtn(id, key) {
+function toggleBtn(id, key, rerun = true) {
   const btn = $(id);
   btn.addEventListener('click', () => {
     state[key] = !state[key];
     btn.classList.toggle('active', state[key]);
     btn.setAttribute('aria-pressed', String(state[key]));
-    scheduleDiff();
+    if (rerun) scheduleDiff();
+    else renderDiff();
   });
 }
 toggleBtn('#ignoreWSBtn', 'ignoreWS');
 toggleBtn('#ignoreCaseBtn', 'ignoreCase');
+toggleBtn('#onlyDiffBtn', 'onlyDiff', false);
 
 $('#copyDiffBtn').addEventListener('click', async () => {
   const text = buildUnifiedDiffText();
@@ -883,6 +942,77 @@ $('#downloadDiffBtn').addEventListener('click', () => {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
   showToast('已下载 diff.diff');
 });
+
+/* ---------- 最大化查看 ---------- */
+const fullscreenBtn = $('#fullscreenBtn');
+const ICON_EXPAND = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>';
+const ICON_SHRINK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3"/></svg>';
+function setMaximized(on) {
+  state.maximized = on;
+  $('#main').classList.toggle('maximized', on);
+  const label = on ? '退出全屏' : '全屏查看';
+  fullscreenBtn.innerHTML = on ? ICON_SHRINK : ICON_EXPAND;
+  fullscreenBtn.title = label;
+  fullscreenBtn.setAttribute('aria-label', label);
+}
+fullscreenBtn.addEventListener('click', () => setMaximized(!state.maximized));
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && state.maximized) setMaximized(false);
+});
+setMaximized(false);
+
+/* ---------- 会话保存与恢复 ---------- */
+const SESSION_KEY = 'diff-session';
+function saveSession() {
+  try {
+    localStorage.setItem(SESSION_KEY, JSON.stringify({
+      left: $('#leftInput').value,
+      right: $('#rightInput').value,
+      view: state.view,
+      ignoreWS: state.ignoreWS,
+      ignoreCase: state.ignoreCase,
+      onlyDiff: state.onlyDiff
+    }));
+  } catch {}
+}
+function loadSession() {
+  try { return JSON.parse(localStorage.getItem(SESSION_KEY)); } catch { return null; }
+}
+function hideRestoreBar() {
+  $('#restoreBar').classList.remove('show');
+}
+function refreshToggle(id, key) {
+  const btn = $(id);
+  btn.classList.toggle('active', state[key]);
+  btn.setAttribute('aria-pressed', String(state[key]));
+}
+function applySession(s) {
+  $('#leftInput').value = s.left || '';
+  $('#rightInput').value = s.right || '';
+  setView(s.view === 'unified' ? 'unified' : 'side');
+  state.ignoreWS = !!s.ignoreWS;
+  state.ignoreCase = !!s.ignoreCase;
+  state.onlyDiff = !!s.onlyDiff;
+  refreshToggle('#ignoreWSBtn', 'ignoreWS');
+  refreshToggle('#ignoreCaseBtn', 'ignoreCase');
+  refreshToggle('#onlyDiffBtn', 'onlyDiff');
+  runDiff();
+}
+$('#restoreYes').addEventListener('click', () => {
+  const s = loadSession();
+  hideRestoreBar();
+  if (!s) return;
+  applySession(s);
+  showToast('已恢复上次会话');
+});
+$('#restoreNo').addEventListener('click', hideRestoreBar);
+// 用户开始输入新内容后不再提示
+$('#leftInput').addEventListener('input', hideRestoreBar);
+$('#rightInput').addEventListener('input', hideRestoreBar);
+(function initRestore() {
+  const s = loadSession();
+  if (s && (s.left || s.right)) $('#restoreBar').classList.add('show');
+})();
 
 /* ---------- 主题切换 ---------- */
 const themeBtn = $('#themeBtn');
