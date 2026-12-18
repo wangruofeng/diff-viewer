@@ -37,6 +37,6 @@ open index.html        # macOS
 
 已通过 GitHub Pages 部署，可直接访问：
 
-🔗 **https://blog.wangruofeng007.com/diff-viewer/**
+🔗 **https://wangruofeng.github.io/diff-viewer/**
 
 源码仓库：https://github.com/wangruofeng/diff-viewer
